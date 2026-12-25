@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>فاحص أمان المواقع</title>
+<meta name="description" content="فحص غير تدخّلي لنقاط ضعف موقع تملكه: التشفير، ترويسات الحماية، الملفات المكشوفة، وسجلات البريد — بتقرير عربي واضح.">
+<meta name="theme-color" content="#0b1f33">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="فاحص الأمان">
+<link rel="icon" href="/icon-192.png">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path fill="#38d39f" d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5l-8-3Z"/><path fill="#0b1f33" d="m10.6 15.4-3-3 1.4-1.4 1.6 1.6 4-4L16 10l-5.4 5.4Z"/></svg>
+    <div><b>فاحص أمان المواقع</b><span>فحص غير تدخّلي لموقع تملكه</span></div>
+  </div>
+  <button id="installBtn" class="ghost" hidden>تثبيت</button>
+</header>
+
+<main>
+  <section class="card" id="formCard">
+    <label class="lbl" for="url">عنوان الموقع</label>
+    <input id="url" type="url" inputmode="url" dir="ltr" placeholder="https://example.com" autocomplete="url" spellcheck="false">
+    <p class="hint">انسخ العنوان من فوق في المتصفح وحطه هنا، بالـ https لو موجود.</p>
+
+    <div class="own">
+      <label class="check">
+        <input type="checkbox" id="own">
+        <span>أنا مالك الموقع ده، أو معايا تصريح كتابي بفحصه</span>
+      </label>
+      <label class="lbl" for="confirm">اكتب اسم النطاق للتأكيد</label>
+      <input id="confirm" type="text" dir="ltr" placeholder="example.com" autocomplete="off" spellcheck="false">
+      <p class="hint">بنتأكد إن النطاق اللي هيتفحص هو نفسه اللي أكدت عليه.</p>
+    </div>
+
+    <details class="adv">
+      <summary>إعدادات متقدمة</summary>
+      <label class="lbl" for="code">كود الدخول (لو الاستضافة بتطلبه)</label>
+      <input id="code" type="password" dir="ltr" autocomplete="off" placeholder="اختياري">
+      <label class="lbl" for="label">اسم يظهر في التقرير (اختياري)</label>
+      <input id="label" type="text" placeholder="مثال: متجر البركة">
+    </details>
+
+    <button id="go" class="primary">ابدأ الفحص</button>
+    <p class="legal">الفحص بيقرا ردود الموقع بس: ما بيحاولش يستغل ثغرة، ولا يرفع ملفات، ولا يدخل أي نموذج. فحص موقع مش بتاعك من غير تصريح ممنوع قانونيًا.</p>
+  </section>
+
+  <section class="card busy" id="busy" hidden>
+    <div class="spin" aria-hidden="true"></div>
+    <div>
+      <b id="busyTitle">بيفحص الموقع…</b>
+      <p class="hint" id="busyStep">بيبدأ الاتصال</p>
+    </div>
+  </section>
+
+  <section id="result" hidden>
+    <div class="card">
+      <div class="scoreRow">
+        <div class="gauge" id="gauge"><div><span id="score">0</span><small>من 100</small></div></div>
+        <div class="scoreTxt">
+          <b id="grade">—</b>
+          <p class="hint" id="verdict"></p>
+          <p class="hint" id="scanned"></p>
+        </div>
+      </div>
+      <div class="chips" id="chips"></div>
+      <div class="actions">
+        <a id="fullReport" class="primary link" target="_blank" rel="noopener">التقرير الكامل</a>
+        <button id="again" class="ghost">فحص موقع تاني</button>
+      </div>
+    </div>
+
+    <h2 class="sec" id="findTitle">الملاحظات</h2>
+    <div id="findings"></div>
+
+    <h2 class="sec" id="passTitle">حاجات سليمة</h2>
+    <div id="passes" class="card"></div>
+  </section>
+
+  <section class="card help">
+    <h2>إيه اللي بيتفحص</h2>
+    <ul>
+      <li>التشفير والشهادة وإصدارات TLS، والتحويل من HTTP لـ HTTPS</li>
+      <li>ترويسات الحماية: HSTS، CSP، الحماية من Clickjacking، nosniff، Referrer</li>
+      <li>أعلام الكوكيز: Secure وHttpOnly وSameSite</li>
+      <li>ملفات ومسارات مكشوفة: Git، .env، نسخ احتياطية، قواعد بيانات، phpinfo، لوحات إدارة</li>
+      <li>عرض قوائم المجلدات، وrobots.txt، وكشف نسخة السيرفر أو ووردبريس</li>
+      <li>طرق HTTP، وإعدادات CORS، والمحتوى اللي بيحمّل على HTTP</li>
+      <li>سجلات البريد: SPF وDMARC وCAA — وده اللي بيمنع انتحال إيميلاتك</li>
+    </ul>
+  </section>
+</main>
+
+<footer class="foot">
+  <span>فحص آلي لنقاط الضعف الشائعة — مش بديل عن اختبار اختراق متخصص.</span>
+</footer>
+
+<script src="/app.js"></script>
+</body>
+</html>
