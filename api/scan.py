@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# HARDENED_V2_BASE — أساس v2.1 (scan_core) + فلترة عناوين أوسع
 # -*- coding: utf-8 -*-
 """
 فاحص أمان المواقع — أداة فحص غير تدخّلي (Non-intrusive) لموقع تملكه أو لديك تصريح كتابي بفحصه.
@@ -17,6 +18,23 @@
 import argparse
 import datetime
 import html
+import ipaddress
+
+# التحقق من الشهادات شغال دايمًا، وحزمة الشهادات من certifi صريحة عشان ما نعتمدش
+# على وجود ca-certificates جوه الكونتينر.
+try:
+    import certifi as _certifi
+    CAFILE = _certifi.where()
+    CA_SOURCE = "certifi"
+except Exception:
+    CAFILE = None
+    CA_SOURCE = "system"
+
+
+def _tls_ctx():
+    if CAFILE:
+        return ssl.create_default_context(cafile=CAFILE)
+    return ssl.create_default_context()
 import json
 import random
 import re
@@ -32,7 +50,7 @@ try:
 except ImportError:  # pragma: no cover
     raise SystemExit("Python 3 required")
 
-UA = "AlBarakaSiteAudit/1.0 (owner-authorised passive security review)"
+UA = "AlBarakaSiteAudit/1.0 (owner-authorised bounded active read-only security review)"
 SEV_ORDER = ["critical", "high", "medium", "low", "info"]
 SEV_AR = {
     "critical": "خطير جدًا",
@@ -79,13 +97,80 @@ class Resp:
             return ""
 
 
+# عناوين إضافية ممنوعة: multicast، فضاء مشترك، NAT64، نطاقات توثيق/اختبار، و IPv4 جوه IPv6
+_EXTRA_BLOCKED = [ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24",
+    "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+    "255.255.255.255/32", "::/128", "::1/128", "::ffff:0:0/96", "64:ff9b::/96",
+    "64:ff9b:1::/48", "100::/64", "2001::/32", "2001:db8::/32", "2002::/16",
+    "fc00::/7", "fe80::/10", "ff00::/8",
+)]
+
+
+def _addr_public(addr):
+    """عنوان عام فعلاً؟ (is_global لوحدها بتسمح بـmulticast و NAT64 و 192.0.0.0/24)"""
+    if addr.version == 6:
+        if addr.ipv4_mapped is not None and not _addr_public(addr.ipv4_mapped):
+            return False
+        if addr.sixtofour is not None and not _addr_public(addr.sixtofour):
+            return False
+    for net in _EXTRA_BLOCKED:
+        if addr.version == net.version and addr in net:
+            return False
+    return bool(addr.is_global) and not (addr.is_multicast or addr.is_reserved
+                                         or addr.is_loopback or addr.is_link_local)
+
+
+def resolve_public_host(host, port):
+    """Resolve once per request and reject every non-global destination IP."""
+    try:
+        literal = ipaddress.ip_address(host)
+        addresses = [literal]
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise PermissionError("تعذر التحقق من عنوان DNS بأمان.") from exc
+        addresses = []
+        for info in infos:
+            try:
+                addresses.append(ipaddress.ip_address(info[4][0].split('%')[0]))
+            except ValueError:
+                continue
+    if not addresses:
+        raise PermissionError("النطاق لا يملك عنوان IP صالحًا.")
+    # Fail closed if ANY DNS answer is private, reserved, loopback, link-local, etc.
+    if any(not _addr_public(addr) for addr in addresses):
+        raise PermissionError("تم منع عنوان داخلي أو غير عام (حماية SSRF).")
+    return str(addresses[0])
+
+
+class _PinnedHTTPConnection(httplib.HTTPConnection):
+    def __init__(self, host, port, ip, timeout):
+        super().__init__(host, port, timeout=timeout)
+        self._pinned_ip = ip
+
+    def connect(self):
+        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+
+
+class _PinnedHTTPSConnection(httplib.HTTPSConnection):
+    def __init__(self, host, port, ip, timeout, context):
+        super().__init__(host, port, timeout=timeout, context=context)
+        self._pinned_ip = ip
+
+    def connect(self):
+        raw = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+
+
 class Fetcher:
-    """عميل HTTP بسيط: طلب واحد في المرة، بفاصل زمني، وبسقف لعدد الطلبات."""
+    """عميل HTTP محدود، يتحقق من كل وجهة ويثبت IP الاتصال لمنع DNS rebinding."""
 
     def __init__(self, delay=0.8, timeout=10.0, max_requests=90, allow_private=False):
-        self.delay = delay
-        self.timeout = timeout
-        self.max_requests = max_requests
+        self.delay = max(0.25, float(delay))
+        self.timeout = min(max(float(timeout), 2.0), 12.0)
+        self.max_requests = min(max(int(max_requests), 1), 100)
         self.allow_private = allow_private
         self.count = 0
         self.last = 0.0
@@ -101,54 +186,56 @@ class Fetcher:
     def request(self, url, method="GET", headers=None, want_body=True, max_bytes=120000,
                 verify=True, redirects=0):
         self._pace()
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError("عنوان URL غير صالح")
+        if parts.username or parts.password:
+            raise ValueError("بيانات الدخول داخل URL غير مسموح بها")
+        host = parts.hostname.encode("idna").decode("ascii")
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        if (parts.scheme == "https" and port != 443) or (parts.scheme == "http" and port != 80):
+            raise PermissionError("مسموح فقط بمنافذ HTTP/HTTPS القياسية 80 و443.")
+        ip = resolve_public_host(host, port) if not self.allow_private else socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0]
         self.count += 1
         self.last = time.time()
-        parts = urllib.parse.urlsplit(url)
-        if parts.scheme not in ("http", "https"):
-            raise ValueError("unsupported scheme: %s" % parts.scheme)
-        host = parts.hostname
-        port = parts.port or (443 if parts.scheme == "https" else 80)
-        path = parts.path or "/"
-        if parts.query:
-            path += "?" + parts.query
+        path = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
         hdrs = {
             "User-Agent": UA,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "ar,en;q=0.8",
             "Connection": "close",
+            "Host": host if port in (80, 443) else "%s:%d" % (host, port),
         }
         if headers:
             hdrs.update(headers)
-        ctx = None
-        if parts.scheme == "https":
-            if verify:
-                ctx = ssl.create_default_context()
-            else:
-                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
+        ctx = _tls_ctx() if parts.scheme == "https" and verify else None
+        if parts.scheme == "https" and not verify:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
         t0 = time.time()
         conn = None
         try:
             if parts.scheme == "https":
-                conn = httplib.HTTPSConnection(host, port, timeout=self.timeout, context=ctx)
+                conn = _PinnedHTTPSConnection(host, port, ip, self.timeout, ctx)
             else:
-                conn = httplib.HTTPConnection(host, port, timeout=self.timeout)
+                conn = _PinnedHTTPConnection(host, port, ip, self.timeout)
             conn.request(method, path, headers=hdrs)
             raw = conn.getresponse()
-            body = raw.read(max_bytes) if want_body else b""
+            body = raw.read(min(max(int(max_bytes), 0), 200000)) if want_body else b""
             hdrs_out = raw.getheaders()
             status = raw.status
-            tls = getattr(conn.sock, "version", lambda: None)() if hasattr(conn, "sock") and conn.sock else None
+            tls = getattr(conn.sock, "version", lambda: None)() if conn.sock else None
             elapsed = int((time.time() - t0) * 1000)
             self.log.append({"method": method, "url": url, "status": status, "ms": elapsed})
             r = Resp(url, status, hdrs_out, body, elapsed, tls=tls)
-            if 300 <= status < 400 and redirects < 4:
+            if 300 <= status < 400:
                 loc = r.h("location")
                 if loc:
-                    nxt = urllib.parse.urljoin(url, loc)
-                    r.redirect_to = nxt
+                    r.redirect_to = urllib.parse.urljoin(url, loc)
             return r
+        except (PermissionError, ValueError):
+            raise
         except ssl.SSLError as e:
             elapsed = int((time.time() - t0) * 1000)
             self.log.append({"method": method, "url": url, "status": "SSL error", "ms": elapsed})
@@ -165,15 +252,22 @@ class Fetcher:
                     pass
 
     def follow(self, url, **kw):
-        """يتبع التحويلات حتى 5 خطوات ويعيد آخر رد + سلسلة الأكواد."""
+        """يتبع التحويلات العامة فقط؛ كل قفزة يعاد فحص DNS وIP قبل الاتصال."""
         chain = []
         cur = url
-        for _ in range(6):
+        original_host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
+        for _ in range(5):
             r = self.request(cur, **kw)
             chain.append((cur, r.status))
             nxt = getattr(r, "redirect_to", None)
             if not nxt or not (300 <= r.status < 400):
                 r.chain = chain
+                return r
+            next_host = (urllib.parse.urlsplit(nxt).hostname or "").lower().rstrip(".")
+            # Do not let an authorized site turn this scanner into a cross-site scanner.
+            if next_host != original_host:
+                r.chain = chain
+                r.redirect_blocked = True
                 return r
             cur = nxt
         r.chain = chain
@@ -199,22 +293,10 @@ def passing(fid, cat, title, detail):
 
 def is_private_host(host):
     try:
-        infos = socket.getaddrinfo(host, None)
-    except Exception:
+        resolve_public_host(host, 443)
         return False
-    for info in infos:
-        addr = info[4][0]
-        if addr.startswith("127.") or addr.startswith("10.") or addr.startswith("192.168.") or addr.startswith("169.254."):
-            return True
-        if addr.startswith("172."):
-            try:
-                if 16 <= int(addr.split(".")[1]) <= 31:
-                    return True
-            except Exception:
-                pass
-        if addr in ("::1", "0.0.0.0") or addr.startswith("fc") or addr.startswith("fd") or addr.startswith("fe80"):
-            return True
-    return False
+    except Exception:
+        return True
 
 
 # ---------------------------------------------------------------- DNS عبر HTTPS
@@ -287,11 +369,13 @@ def check_transport(fetcher, host, base_scheme, findings, passes):
     return https_ok
 
 
-def tls_probe(host, port=443, timeout=8):
+def tls_probe(host, port=443, timeout=1.0):
     info = {"cert": None, "version": None, "cipher": None, "error": None, "versions": {}}
+    pinned_ip = None
     try:
-        ctx = ssl.create_default_context()
-        with socket.create_connection((host, port), timeout=timeout) as s:
+        ctx = _tls_ctx()
+        pinned_ip = resolve_public_host(host, port)
+        with socket.create_connection((pinned_ip, port), timeout=timeout) as s:
             with ctx.wrap_socket(s, server_hostname=host) as ss:
                 info["cert"] = ss.getpeercert()
                 info["version"] = ss.version()
@@ -301,6 +385,8 @@ def tls_probe(host, port=443, timeout=8):
         info["error"] = "شهادة غير موثوقة: %s" % e.verify_message
     except Exception as e:
         info["error"] = "%s: %s" % (type(e).__name__, e)
+    if not pinned_ip:
+        return info
     for name, ver in (("TLSv1", ssl.TLSVersion.TLSv1), ("TLSv1.1", ssl.TLSVersion.TLSv1_1),
                       ("TLSv1.2", ssl.TLSVersion.TLSv1_2), ("TLSv1.3", ssl.TLSVersion.TLSv1_3)):
         try:
@@ -313,7 +399,7 @@ def tls_probe(host, port=443, timeout=8):
                 ctx.set_ciphers("DEFAULT@SECLEVEL=0")
             except Exception:
                 pass
-            with socket.create_connection((host, port), timeout=timeout) as s:
+            with socket.create_connection((pinned_ip, port), timeout=timeout) as s:
                 with ctx.wrap_socket(s, server_hostname=host) as ss:
                     neg = ss.version() or ""
                     info["versions"][name] = neg
@@ -673,9 +759,6 @@ def check_paths(fetcher, base, findings, passes):
             if SIGS[sig](r.status, r.body):
                 found += 1
                 ev = "%s → %s (حجم الرد %d بايت)" % (path, r.status, len(r.body))
-                snippet = _t(r.body[:220]).replace("\n", " ").strip()
-                if snippet:
-                    ev += "\nأول محتوى في الرد: " + snippet
                 findings.append(finding("p" + path.replace("/", "-"), sev, "ملفات ومسارات",
                                         title, ev, why, fix))
     except Budget:
@@ -796,6 +879,98 @@ def check_dns_email(fetcher, host, findings, passes):
         passes.append(passing("dns-caa-ok", "البريد والدومين", "سجل CAA موجود", "; ".join(caa)[:200]))
 
 
+
+def _inspect_data_response(body, content_type):
+    """Extract evidence metadata only; never return or persist field values."""
+    text = body.decode("utf-8", "replace")
+    parsed = None
+    if "json" in (content_type or "").lower() or text.lstrip().startswith(("{", "[")):
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            parsed = None
+    keys = set()
+    record_count = 0
+
+    def walk(node, depth=0):
+        nonlocal record_count
+        if depth > 6:
+            return
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if isinstance(key, str):
+                    keys.add(key[:80])
+                if isinstance(value, (dict, list)):
+                    walk(value, depth + 1)
+        elif isinstance(node, list):
+            record_count += sum(1 for item in node if isinstance(item, dict))
+            for item in node[:50]:
+                walk(item, depth + 1)
+
+    if parsed is not None:
+        walk(parsed)
+    else:
+        key_re = re.compile(r'"([A-Za-z_][A-Za-z0-9_ -]{1,50})"\s*:')
+        keys.update(m.group(1) for m in key_re.finditer(text[:12000]))
+
+    sensitive_re = re.compile(
+        r"(?i)(email|e_mail|phone|mobile|password|passwd|token|secret|api.?key|"
+        r"address|national.?id|customer.?id|user.?id|birth.?date|iban|card.?number)")
+    sensitive = sorted({k for k in keys if sensitive_re.search(k)})[:20]
+    return {"record_count": min(record_count, 10000),
+            "field_names": sorted(keys)[:40],
+            "sensitive_fields": sensitive,
+            "is_json": parsed is not None}
+
+
+def check_public_data_exposure(fetcher, base, findings, passes):
+    """Bounded active read-only verification of unauthenticated data exposure."""
+    paths = (
+        "/api/users", "/api/customers", "/api/orders",
+        "/api/v1/users", "/api/v1/customers", "/api/v1/orders",
+        "/api/export", "/export", "/export.csv",
+        "/backup", "/dump", "/debug", "/actuator/env",
+        "/swagger.json", "/openapi.json",
+    )
+    exposed, checked = [], 0
+    for path in paths:
+        try:
+            r = fetcher.request(base.rstrip("/") + path, method="GET",
+                                max_bytes=12288, redirects=0)
+        except Budget:
+            break
+        except (PermissionError, ValueError):
+            continue
+        checked += 1
+        if r.status != 200 or not r.body:
+            continue
+        ctype = (r.h("content-type") or "").lower()
+        if not any(x in ctype for x in ("json", "text", "xml", "csv")) and not r.text.lstrip().startswith(("{", "[")):
+            continue
+        meta = _inspect_data_response(r.body, ctype)
+        if meta["record_count"] > 0 or meta["sensitive_fields"]:
+            exposed.append({"path": path, "status": r.status,
+                            "records": meta["record_count"],
+                            "fields": meta["sensitive_fields"] or meta["field_names"][:12]})
+
+    if exposed:
+        evidence = "\n".join(
+            "%s → HTTP %d؛ سجلات كائنات مرصودة: %d؛ أسماء حقول فقط: %s" %
+            (item["path"], item["status"], item["records"],
+             ", ".join(item["fields"]) if item["fields"] else "لا توجد أسماء حقول واضحة")
+            for item in exposed[:10])
+        findings.append(finding(
+            "data-access-confirmed", "high", "اختبار وصول البيانات النشط",
+            "تمكن الفاحص من قراءة استجابة بيانات عامة دون تسجيل دخول", evidence,
+            "أرسل الفاحص طلبات GET فعلية دون بيانات اعتماد، واستلم استجابات تشبه بيانات API أو التصدير. تم تحليل الاستجابة داخل الذاكرة واستخراج عدد السجلات وأسماء الحقول فقط؛ لم تُحفظ أو تُعرض قيم السجلات.",
+            "اجعل واجهات البيانات تتطلب مصادقة وتفويضًا على مستوى كل سجل. أوقف التصدير العام، وراجع سجلات الوصول، وغيّر أي أسرار مكشوفة. أعد الاختبار ببيانات وهمية وحسابات اختبار."))
+    else:
+        passes.append(passing(
+            "data-access-not-observed", "اختبار وصول البيانات النشط",
+            "لم يتمكن الفاحص من تأكيد قراءة بيانات عبر المسارات المختبرة",
+            "أُرسلت طلبات GET فعلية دون تسجيل دخول إلى %d مسارًا؛ لم تظهر استجابة بيانات مؤكدة. لا يشمل ذلك المسارات غير المعروفة أو البيانات خلف تسجيل الدخول." % checked))
+
+
 def check_content(resp, base, findings, passes):
     if not resp or not resp.body:
         return
@@ -846,12 +1021,18 @@ def run_scan(url, allow_private=False, delay=0.8, timeout=10.0, max_requests=90,
         url = "https://" + (url or "").strip()
     parts = urllib.parse.urlsplit(url)
     host = parts.hostname
-    if not host:
-        raise ValueError("عنوان غير صالح")
-    if is_private_host(host) and not allow_private:
-        raise PermissionError("العنوان ده داخلي أو محلي. الفحص مسموح للمواقع العامة بس.")
+    if not host or parts.scheme.lower() not in ("http", "https"):
+        raise ValueError("عنوان غير صالح؛ استخدم http أو https.")
+    if parts.username or parts.password or not host or len(url) > 2048:
+        raise ValueError("عنوان URL غير مقبول.")
+    port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    if (parts.scheme.lower() == "https" and port != 443) or (parts.scheme.lower() == "http" and port != 80):
+        raise PermissionError("مسموح فقط بمنافذ 80 و443.")
+    host = host.encode("idna").decode("ascii").lower().rstrip(".")
+    if not allow_private:
+        resolve_public_host(host, port)
     scheme = parts.scheme.lower()
-    netloc = parts.netloc
+    netloc = host
     base = "%s://%s" % (scheme, netloc)
     fetcher = Fetcher(delay=delay, timeout=timeout, max_requests=max_requests,
                       allow_private=allow_private)
@@ -890,6 +1071,8 @@ def run_scan(url, allow_private=False, delay=0.8, timeout=10.0, max_requests=90,
     say("بفحص طرق HTTP و CORS")
     check_methods(fetcher, base, findings, passes)
     check_cors(fetcher, base, findings, passes)
+    say("بيختبر إتاحة بيانات عامة بدون تسجيل دخول (بيانات الاستجابة لا تُحفظ)")
+    check_public_data_exposure(fetcher, base, findings, passes)
     say("بدور على ملفات ومسارات مكشوفة")
     check_paths(fetcher, base, findings, passes)
     check_robots(fetcher, base, findings, passes)
@@ -1062,11 +1245,14 @@ def render_html(data):
 
 # ---------------------------------------------------------------- سطر الأوامر
 def _norm_host(u):
-    u = (u or "").strip().lower()
-    if "//" in u:
-        u = urllib.parse.urlsplit(u).hostname or ""
-    u = u.split("/")[0].split(":")[0]
-    return u[4:] if u.startswith("www.") else u
+    raw = (u or "").strip()
+    try:
+        parsed = urllib.parse.urlsplit(raw if "://" in raw else "https://" + raw)
+        host = parsed.hostname or ""
+        return host.encode("idna").decode("ascii").lower().rstrip(".").removeprefix("www.")
+    except Exception:
+        return ""
+
 
 
 def main(argv=None):
@@ -1124,19 +1310,22 @@ if __name__ == "__main__":
 
 
 # ---------------------------------------------------------------- Vercel / serverless
-# ده الجزء اللي بيشتغل كـ Serverless Function على Vercel: POST /api/scan
+# انقل هذا الملف إلى api/scan.py كواجهة، واستورد handler من scan_core.py.
 import json as _json
 import os as _os
 import time as _time
 from http.server import BaseHTTPRequestHandler as _Base
 
 _V_ACCESS = _os.environ.get("ACCESS_CODE", "").strip()
-_V_RATE = int(_os.environ.get("RATE_LIMIT_HOUR", "6"))
-_V_DELAY = float(_os.environ.get("SCAN_DELAY", "0.4"))
+_V_RATE = min(max(int(_os.environ.get("RATE_LIMIT_HOUR", "4")), 1), 20)
+_V_DELAY = min(max(float(_os.environ.get("SCAN_DELAY", "0.5")), 0.5), 3.0)
 _V_HITS = {}
+_V_AUTH_HITS = {}
 
 
 def _rate_ok(ip):
+    # Best-effort per-instance guard. For a public deployment, also enable Vercel Firewall
+    # rate limiting because serverless memory is not shared between instances.
     now = _time.time()
     arr = [t for t in _V_HITS.get(ip, []) if now - t < 3600]
     if len(arr) >= _V_RATE:
@@ -1148,7 +1337,7 @@ def _rate_ok(ip):
 
 
 class handler(_Base):
-    server_version = "SiteAudit/1.0"
+    server_version = ""
     sys_version = ""
 
     def log_message(self, *a):
@@ -1159,50 +1348,80 @@ class handler(_Base):
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "no-store, max-age=0")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self):
-        return self._json(200, {"ok": True, "service": "site-audit", "version": "1.0"})
+        return self._json(200, {"ok": True, "service": "site-audit", "version": "2.1"})
 
     def do_OPTIONS(self):
-        self.send_response(204)
+        self.send_response(405)
+        self.send_header("Allow", "POST, GET")
         self.end_headers()
 
     def do_POST(self):
+        if not _V_ACCESS:
+            return self._json(503, {"ok": False, "error": "الخدمة غير مهيأة: اضبط ACCESS_CODE في إعدادات الاستضافة أولًا."})
+        if self.headers.get("Transfer-Encoding"):
+            return self._json(400, {"ok": False, "error": "نوع نقل الطلب غير مسموح."})
+        if "application/json" not in (self.headers.get("Content-Type") or "").lower():
+            return self._json(415, {"ok": False, "error": "استخدم application/json."})
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-            if n > 20000:
-                return self._json(413, {"ok": False, "error": "الطلب كبير"})
-            payload = _json.loads(self.rfile.read(n) or b"{}")
+            n = int(self.headers.get("Content-Length") or "0")
+            if n <= 0 or n > 8000:
+                return self._json(413, {"ok": False, "error": "حجم الطلب غير مقبول."})
+            payload = _json.loads(self.rfile.read(n))
+            if not isinstance(payload, dict):
+                raise ValueError("object required")
         except Exception:
-            return self._json(400, {"ok": False, "error": "طلب غير صالح"})
+            return self._json(400, {"ok": False, "error": "طلب JSON غير صالح."})
 
-        if _V_ACCESS and str(payload.get("access_code", "")).strip() != _V_ACCESS:
-            return self._json(401, {"ok": False, "error": "كود الدخول غلط."})
+        ip = (self.headers.get("x-real-ip") or self.headers.get("x-vercel-forwarded-for") or self.client_address[0]).split(",")[0].strip()
+        auth_now = _time.time()
+        failed = [t for t in _V_AUTH_HITS.get(ip, []) if auth_now - t < 3600]
+        if len(failed) >= 10:
+            _V_AUTH_HITS[ip] = failed
+            return self._json(429, {"ok": False, "error": "محاولات الدخول كثيرة؛ حاول لاحقًا."})
+        if not __import__("hmac").compare_digest(str(payload.get("access_code", "")), _V_ACCESS):
+            failed.append(auth_now)
+            _V_AUTH_HITS[ip] = failed
+            return self._json(401, {"ok": False, "error": "كود الدخول غير صحيح."})
 
         url = str(payload.get("url", "")).strip()
         confirm = str(payload.get("confirm", "")).strip()
-        if not url:
-            return self._json(400, {"ok": False, "error": "اكتب عنوان الموقع."})
-        if not confirm:
-            return self._json(400, {"ok": False, "error": "لازم تأكد إن الموقع ملكك أو معاك تصريح بفحصه."})
-        if _norm_host(confirm) != _norm_host(url):
-            return self._json(400, {"ok": False, "error": "التأكيد مش مطابق للنطاق."})
-
-        ip = (self.headers.get("x-forwarded-for") or self.client_address[0]).split(",")[0].strip()
-        if not _rate_ok(ip):
-            return self._json(429, {"ok": False, "error": "وصلت لحد الفحوصات المسموح في الساعة (%d)." % _V_RATE})
-
+        if not url or len(url) > 2048 or not confirm or len(confirm) > 253:
+            return self._json(400, {"ok": False, "error": "أدخل رابطًا ونطاق تأكيد صالحين."})
         try:
-            data = run_scan(url, allow_private=False, delay=_V_DELAY, timeout=9.0,
-                            max_requests=80, label=str(payload.get("label", "")).strip() or None)
+            parts = urllib.parse.urlsplit(url if re.match(r"^https?://", url, re.I) else "https://" + url)
+            if parts.scheme.lower() not in ("http", "https") or not parts.hostname or parts.username or parts.password:
+                raise ValueError()
+            target_host = parts.hostname.encode("idna").decode("ascii").lower().rstrip(".")
+            confirm_parts = urllib.parse.urlsplit(confirm if "://" in confirm else "https://" + confirm)
+            confirm_host = (confirm_parts.hostname or "").encode("idna").decode("ascii").lower().rstrip(".")
+            if not confirm_host or not __import__("hmac").compare_digest(target_host, confirm_host):
+                return self._json(400, {"ok": False, "error": "نطاق التأكيد لا يطابق النطاق المطلوب."})
+            # Ownership checkbox/name is not proof. Keep service behind a mandatory secret.
+            resolve_public_host(target_host, parts.port or (443 if parts.scheme == "https" else 80))
         except PermissionError as e:
             return self._json(403, {"ok": False, "error": str(e)})
-        except Exception as e:
-            return self._json(500, {"ok": False, "error": "الفحص وقف: %s" % e})
+        except Exception:
+            return self._json(400, {"ok": False, "error": "عنوان الموقع غير صالح."})
+
+        # Prefer platform-provided client IP; never trust the leftmost arbitrary X-Forwarded-For.
+        if not _rate_ok(ip):
+            return self._json(429, {"ok": False, "error": "تم بلوغ حد الفحوصات في الساعة."})
+        try:
+            data = run_scan(url, allow_private=False, delay=_V_DELAY, timeout=8.0,
+                            max_requests=38, label=str(payload.get("label", ""))[:80].strip() or None)
+        except PermissionError as e:
+            return self._json(403, {"ok": False, "error": str(e)})
+        except Exception:
+            return self._json(500, {"ok": False, "error": "تعذر إكمال الفحص. راجع إعدادات الاستضافة وسجلات التشغيل."})
 
         c = counts(data["findings"])
         return self._json(200, {
@@ -1214,3 +1433,4 @@ class handler(_Base):
             "passes": data["passes"],
             "report_html": render_html(data),
         })
+
