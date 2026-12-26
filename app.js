@@ -11,6 +11,16 @@ function hostOf(v){
   }catch(e){ return ''; }
 }
 
+/* ---------- القفل على مستوى التطبيق ---------- */
+(function(){
+  const c = $('code');
+  if (c){
+    const l = document.querySelector('label[for="code"]');
+    if (l) l.style.display = 'none';
+    c.style.display = 'none';
+  }
+})();
+
 /* ---------- تثبيت التطبيق ---------- */
 let installEvent = null;
 window.addEventListener('beforeinstallprompt', (e) => {
@@ -35,7 +45,7 @@ $('confirm').addEventListener('input', () => { $('confirm').dataset.touched = '1
 
 /* ---------- خطوات التقدم ---------- */
 const STEPS = ['بيبدأ الاتصال بالموقع','بيفحص الشهادة والتشفير','بيفحص ترويسات الحماية والكوكيز',
-  'بيدور على ملفات ومسارات مكشوفة','بيفحص سجلات البريد والدومين','بيجهز التقرير'];
+  'بينفذ طلبات GET فعلية لاختبار إتاحة بيانات API دون تسجيل دخول','بيدور على ملفات ومسارات مكشوفة','بيفحص سجلات البريد والدومين','بيجهز التقرير'];
 let stepTimer = null;
 function startSteps(){
   let i = 0;
@@ -70,12 +80,14 @@ async function run(){
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
         url: url, confirm: confirm,
-        access_code: $('code').value.trim(),
         label: $('label').value.trim()
       })
     });
     const data = await res.json().catch(() => ({ok:false, error:'رد غير مفهوم من السيرفر.'}));
-    if (!res.ok || !data.ok) throw new Error(data.error || ('خطأ ' + res.status));
+    if (!res.ok || !data.ok){
+      if (data && data.needs_verification) showProof(data);
+      throw new Error(data.error || ('خطأ ' + res.status));
+    }
     render(data);
     try{ localStorage.setItem('lastReport', JSON.stringify({url, at: Date.now(), id: data.report_id})); }catch(e){}
   }catch(err){
@@ -85,6 +97,51 @@ async function run(){
     $('busy').hidden = true;
     $('go').disabled = false;
   }
+}
+
+/* ---------- إثبات ملكية النطاق بسجل DNS ---------- */
+$('verifyBtn').addEventListener('click', verifyOwnership);
+
+async function verifyOwnership(){
+  const url = $('url').value.trim();
+  clearError();
+  if (!url) return showError('اكتب عنوان الموقع الأول.');
+  const btn = $('verifyBtn');
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = 'بيدور على السجل…';
+  try{
+    const res = await fetch('/api/verify', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({url: url})
+    });
+    const d = await res.json().catch(() => ({ok:false, error:'رد غير مفهوم من السيرفر.'}));
+    if (!res.ok || !d.ok) throw new Error(d.error || ('خطأ ' + res.status));
+    showProof(d);
+  }catch(err){
+    showError(err.message || 'مش عارف أجيب سجل DNS دلوقتي. جرّب تاني.');
+  }finally{
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
+function showProof(d){
+  if (!d || !d.record_name) return;
+  $('recName').textContent = d.record_name;
+  $('recVal').textContent = d.record_value;
+  $('proofOut').hidden = false;
+  const st = $('proofState');
+  if (d.verified){
+    st.textContent = '✔ السجل موجود ومطابق — ملكية النطاق ' + d.domain + ' متأكدة. تقدر تبدأ الفحص.';
+    st.className = 'hint okmsg';
+  } else {
+    st.textContent = 'لسه مش لاقي السجل' + (d.dns_error ? ' (خطأ في قراءة DNS: ' + d.dns_error + ')' : '') +
+      '. ضيفه عند مزود الدومين، واستنى من دقيقة لخمسة لحد ما ينتشر، وبعدها اضغط الزرار تاني.';
+    st.className = 'hint warnmsg';
+  }
+  try{ $('proofOut').scrollIntoView({behavior:'smooth', block:'nearest'}); }catch(e){}
 }
 
 function showError(msg){
@@ -173,6 +230,7 @@ $('again').addEventListener('click', () => {
   $('confirm').value = '';
   $('confirm').dataset.touched = '';
   $('own').checked = false;
+  $('proofOut').hidden = true;
   $('formCard').scrollIntoView({behavior:'smooth', block:'start'});
 });
 
@@ -185,17 +243,3 @@ function esc(s){
 if ('serviceWorker' in navigator){
   window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
 }
-
-/* ---------- عرض تقرير محفوظ عبر ?demo=<id> ---------- */
-(function(){
-  const id = new URLSearchParams(location.search).get('demo');
-  if (!id) return;
-  fetch('/api/report/' + encodeURIComponent(id)).then((r) => r.json()).then((res) => {
-    if (!res.ok) return;
-    const d = res.report;
-    d.report_id = id;
-    d.report_url = '/r/' + id;
-    fetch('/r/' + id).then((r) => r.ok ? r.text() : '').then((h) => { d.report_html = h; render(d); })
-      .catch(() => render(d));
-  }).catch(() => {});
-})();
