@@ -1,10 +1,11 @@
 <!DOCTYPE html>
+<!-- DATA_ACCESS_V21 -->
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>فاحص أمان المواقع</title>
-<meta name="description" content="فحص غير تدخّلي لنقاط ضعف موقع تملكه: التشفير، ترويسات الحماية، الملفات المكشوفة، وسجلات البريد — بتقرير عربي واضح.">
+<meta name="description" content="فحص أمني نشط محدود لموقع تملكه أو لديك تصريح باختباره: التشفير، الحماية، وقراءة API العامة دون تسجيل دخول — بتقرير عربي واضح.">
 <meta name="theme-color" content="#0b1f33">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/icon-192.png">
@@ -13,12 +14,21 @@
 <meta name="apple-mobile-web-app-title" content="فاحص الأمان">
 <link rel="icon" href="/icon-192.png">
 <link rel="stylesheet" href="/style.css">
+<style>
+.proof{margin-top:14px;padding:12px;border:1px dashed #2a4a66;border-radius:12px}
+.recrow{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;margin:6px 0}
+.recrow span{font-size:13px;color:#8aa7bd;min-width:74px}
+.recrow code{background:#0e2233;color:#eaf2f8;border:1px solid #2a4a66;border-radius:8px;padding:4px 8px;
+font-size:13px;overflow-wrap:anywhere;direction:ltr;display:inline-block;max-width:100%}
+.okmsg{color:#38d39f}
+.warnmsg{color:#ffcf8b}
+</style>
 </head>
 <body>
 <header class="top">
   <div class="brand">
     <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path fill="#38d39f" d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5l-8-3Z"/><path fill="#0b1f33" d="m10.6 15.4-3-3 1.4-1.4 1.6 1.6 4-4L16 10l-5.4 5.4Z"/></svg>
-    <div><b>فاحص أمان المواقع</b><span>فحص غير تدخّلي لموقع تملكه</span></div>
+    <div><b>فاحص أمان المواقع</b><span>فحص أمني نشط محدود لموقع تملكه</span></div>
   </div>
   <button id="installBtn" class="ghost" hidden>تثبيت</button>
 </header>
@@ -34,9 +44,22 @@
         <input type="checkbox" id="own">
         <span>أنا مالك الموقع ده، أو معايا تصريح كتابي بفحصه</span>
       </label>
+
+      <div class="proof">
+        <p class="lbl">إثبات ملكية النطاق (إجباري)</p>
+        <p class="hint">الفحص مش بيبدأ غير لما نلاقي سجل DNS من نوع TXT على نطاقك. ده إثبات ملكية حقيقي، مش مجرد كلام مكتوب. اضغط الزرار عشان تعرف السجل المطلوب لنطاقك.</p>
+        <button id="verifyBtn" class="ghost" type="button">اعرف سجل DNS المطلوب</button>
+        <div id="proofOut" hidden>
+          <div class="recrow"><span>اسم السجل</span><code id="recName" dir="ltr"></code></div>
+          <div class="recrow"><span>نوعه</span><code dir="ltr">TXT</code></div>
+          <div class="recrow"><span>القيمة</span><code id="recVal" dir="ltr"></code></div>
+          <p class="hint" id="proofState"></p>
+        </div>
+      </div>
+
       <label class="lbl" for="confirm">اكتب اسم النطاق للتأكيد</label>
       <input id="confirm" type="text" dir="ltr" placeholder="example.com" autocomplete="off" spellcheck="false">
-      <p class="hint">بنتأكد إن النطاق اللي هيتفحص هو نفسه اللي أكدت عليه.</p>
+      <p class="hint">خطوة تانية بعد إثبات الملكية: بنتأكد إن النطاق اللي هيتفحص هو نفسه اللي أكدت عليه.</p>
     </div>
 
     <details class="adv">
@@ -48,7 +71,7 @@
     </details>
 
     <button id="go" class="primary">ابدأ الفحص</button>
-    <p class="legal">الفحص بيقرا ردود الموقع بس: ما بيحاولش يستغل ثغرة، ولا يرفع ملفات، ولا يدخل أي نموذج. فحص موقع مش بتاعك من غير تصريح ممنوع قانونيًا.</p>
+    <p class="legal">الفحص قراءة محدودة فقط للموقع الذي تملكه أو لديك تصريح مكتوب بفحصه. اختبار البيانات يبحث عن مؤشرات حقول حساسة ولا يحفظ قيمها أو يسحب بيانات العملاء، ولا يتجاوز تسجيل الدخول أو يرسل بيانات للخارج. فحص أي موقع دون تصريح ممنوع قانونيًا.</p>
   </section>
 
   <section class="card busy" id="busy" hidden>
@@ -93,6 +116,7 @@
       <li>عرض قوائم المجلدات، وrobots.txt، وكشف نسخة السيرفر أو ووردبريس</li>
       <li>طرق HTTP، وإعدادات CORS، والمحتوى اللي بيحمّل على HTTP</li>
       <li>سجلات البريد: SPF وDMARC وCAA — وده اللي بيمنع انتحال إيميلاتك</li>
+      <li>اختبار نشط محدود: يرسل طلبات GET فعلية دون تسجيل دخول إلى مسارات API والتصدير الشائعة، ويقيس إمكانية قراءة سجلات الاستجابة وأسماء الحقول فقط. لا يرسل حمولات هجومية ولا يحاول تجاوز المصادقة</li>
     </ul>
   </section>
 </main>
